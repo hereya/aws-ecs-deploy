@@ -66,7 +66,14 @@ their DNS belongs to their owner.
 
 ### Secret Management
 
-Environment variables prefixed with `secret://` are automatically stored in AWS Secrets Manager and injected securely into the container.
+Environment variables prefixed with `secret://` are stored outside the task definition and injected securely into the container. The `secretStore` parameter picks where:
+
+| `secretStore` | Storage | Cost |
+|---|---|---|
+| `secretsmanager` (default) | One Secrets Manager secret per value, named `/<stack>/<KEY>` | Billed per secret per month |
+| `ssm` | One SSM Parameter Store `SecureString` (standard tier, AWS-managed `aws/ssm` key) per value, named `/hereya/<stack>/<KEY>` | No monthly charge |
+
+CloudFormation cannot create `SecureString` parameters, so with `ssm` each value is written by a small purpose-built custom resource that never logs a value. Switching an existing deployment from `secretsmanager` to `ssm` is a regular rolling deploy: the parameters and the new task definition are created first, and the old secrets are deleted only once the update has succeeded.
 
 ### IAM Policies
 

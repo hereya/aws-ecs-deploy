@@ -12,6 +12,9 @@ import * as targets from "aws-cdk-lib/aws-route53-targets";
 import { Construct } from "constructs";
 import * as secrets from "aws-cdk-lib/aws-secretsmanager";
 import * as iam from "aws-cdk-lib/aws-iam";
+import * as ssm from "aws-cdk-lib/aws-ssm";
+import * as lambda from "aws-cdk-lib/aws-lambda";
+import * as logs from "aws-cdk-lib/aws-logs";
 
 export class AwsEcsDeployStack extends cdk.Stack {
   constructor(scope: Construct, id: string, props?: cdk.StackProps) {
@@ -119,18 +122,81 @@ export class AwsEcsDeployStack extends cdk.Stack {
       Object.entries(env).filter(([key]) => !key.startsWith("IAM_POLICY_") && !key.startsWith("iamPolicy"))
     );
 
-    const secretEnv = Object.fromEntries(
-      Object.entries(nonPolicyEnv)
-        .filter(([, value]) => (value as string).startsWith("secret://"))
-        .map(([key, value]) => {
-          const plainValue = (value as string).split("secret://")[1];
+    // Where `secret://` values are stored before being injected into the
+    // container. "secretsmanager" (default, historical behaviour): one Secrets
+    // Manager secret per value (billed per secret per month). "ssm": one SSM
+    // Parameter Store SecureString per value (standard tier, encrypted with the
+    // AWS-managed aws/ssm key: no monthly charge). CloudFormation cannot create
+    // SecureString parameters, so they are written by a custom resource.
+    const secretStore = (process.env["secretStore"] ?? "secretsmanager").trim();
+    if (secretStore !== "secretsmanager" && secretStore !== "ssm") {
+      throw new Error(
+        `secretStore must be "secretsmanager" or "ssm" (got "${secretStore}")`
+      );
+    }
+    const secretEntries = Object.entries(nonPolicyEnv)
+      .filter(([, value]) => (value as string).startsWith("secret://"))
+      .map(
+        ([key, value]) =>
+          [key, (value as string).split("secret://")[1]] as [string, string]
+      );
 
+    // SSM writer: a single function per stack, backing one custom resource per
+    // value. Purpose-built (instead of AwsCustomResource, whose handler logs the
+    // whole request — secret value included — to CloudWatch): it never logs a
+    // value, and answers CloudFormation itself.
+    const parameterArn = (name: string) =>
+      cdk.Arn.format(
+        { service: "ssm", resource: "parameter", resourceName: name.slice(1) },
+        this
+      );
+    const secureParameterWriter =
+      secretStore === "ssm" && secretEntries.length > 0
+        ? new lambda.Function(this, "SecureParameterWriter", {
+            runtime: lambda.Runtime.NODEJS_22_X,
+            handler: "index.handler",
+            timeout: cdk.Duration.minutes(1),
+            code: lambda.Code.fromInline(SECURE_PARAMETER_WRITER_CODE),
+            logGroup: new logs.LogGroup(this, "SecureParameterWriterLogs", {
+              retention: logs.RetentionDays.ONE_WEEK,
+              removalPolicy: cdk.RemovalPolicy.DESTROY,
+            }),
+            initialPolicy: [
+              new iam.PolicyStatement({
+                actions: ["ssm:PutParameter", "ssm:DeleteParameter"],
+                resources: [parameterArn(`/hereya/${this.stackName}/*`)],
+              }),
+            ],
+          })
+        : undefined;
+
+    const secretParameterWriters: Construct[] = [];
+    const secretEnv: Record<string, ecs.Secret> = Object.fromEntries(
+      secretEntries.map(([key, plainValue]) => {
+        if (!secureParameterWriter) {
           const secret = new secrets.Secret(this, key, {
             secretName: `/${this.stackName}/${key}`,
             secretStringValue: SecretValue.unsafePlainText(plainValue),
           });
           return [key, ecs.Secret.fromSecretsManager(secret)];
-        })
+        }
+
+        // Under a fixed "/hereya/" root: SSM refuses names starting with
+        // "/aws" or "/ssm", which a bare "/<stack>/" would hit for some stacks.
+        const name = `/hereya/${this.stackName}/${key}`;
+        const writer = new cdk.CustomResource(this, `${key}SecureParameter`, {
+          serviceToken: secureParameterWriter.functionArn,
+          resourceType: "Custom::SecureParameter",
+          properties: { Name: name, Value: plainValue },
+        });
+        secretParameterWriters.push(writer);
+        const parameter = ssm.StringParameter.fromSecureStringParameterAttributes(
+          this,
+          `${key}SecureParameterRef`,
+          { parameterName: name }
+        );
+        return [key, ecs.Secret.fromSsmParameter(parameter)];
+      })
     );
     const plainEnv = Object.fromEntries(
       Object.entries(nonPolicyEnv).filter(
@@ -255,6 +321,11 @@ export class AwsEcsDeployStack extends cdk.Stack {
             }
           : {}),
       }
+    );
+
+    // The parameters must exist before a task using them can start.
+    secretParameterWriters.forEach((writer) =>
+      service.taskDefinition.node.addDependency(writer)
     );
 
     // Optionally raise the ALB idle timeout (default 60s) so slow/large uploads
@@ -389,3 +460,65 @@ function extractDomainZone(
 
   return parts.slice(1).join(".");
 }
+
+
+// Inline handler of the SSM SecureString writer (Node.js 22, AWS SDK v3 is
+// provided by the runtime). Logs only the request type, the parameter name and
+// error names: never a value.
+const SECURE_PARAMETER_WRITER_CODE = `
+const { SSMClient, PutParameterCommand, DeleteParameterCommand } = require("@aws-sdk/client-ssm");
+const https = require("https");
+const ssm = new SSMClient({});
+
+function respond(event, status, physicalId, reason) {
+  const body = JSON.stringify({
+    Status: status,
+    Reason: reason || "",
+    PhysicalResourceId: physicalId,
+    StackId: event.StackId,
+    RequestId: event.RequestId,
+    LogicalResourceId: event.LogicalResourceId,
+    NoEcho: true,
+  });
+  const url = new URL(event.ResponseURL);
+  return new Promise((resolve) => {
+    const req = https.request(
+      {
+        hostname: url.hostname,
+        path: url.pathname + url.search,
+        method: "PUT",
+        headers: { "content-type": "", "content-length": Buffer.byteLength(body) },
+      },
+      (res) => { res.resume(); res.on("end", resolve); }
+    );
+    req.on("error", (e) => { console.log("respond failed: " + e.name); resolve(); });
+    req.end(body);
+  });
+}
+
+exports.handler = async (event) => {
+  const name = event.ResourceProperties.Name;
+  console.log(event.RequestType + " " + name);
+  try {
+    if (event.RequestType === "Delete") {
+      try {
+        await ssm.send(new DeleteParameterCommand({ Name: event.PhysicalResourceId }));
+      } catch (e) {
+        if (e.name !== "ParameterNotFound") throw e;
+      }
+      return await respond(event, "SUCCESS", event.PhysicalResourceId);
+    }
+    await ssm.send(new PutParameterCommand({
+      Name: name,
+      Value: event.ResourceProperties.Value,
+      Type: "SecureString",
+      Tier: "Standard",
+      Overwrite: true,
+    }));
+    return await respond(event, "SUCCESS", name);
+  } catch (e) {
+    console.log(event.RequestType + " " + name + " failed: " + e.name);
+    return await respond(event, "FAILED", event.PhysicalResourceId || name, e.name || "error");
+  }
+};
+`;
