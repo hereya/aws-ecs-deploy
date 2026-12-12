@@ -269,3 +269,65 @@ describe("AwsEcsDeployStack private task subnets", () => {
     expect(networkOf(synth({ privateTasks: "yes" })).AssignPublicIp).toBe("ENABLED");
   });
 });
+
+describe("AwsEcsDeployStack secret store", () => {
+  const savedEnv = process.env;
+  afterEach(() => {
+    process.env = savedEnv;
+  });
+
+  const projectEnv = JSON.stringify({
+    API_KEY: "secret://s3cr3t",
+    dbUrl: "secret://postgres://u:p@h/db",
+    PUBLIC_FLAG: "on",
+  });
+
+  test("defaults to one Secrets Manager secret per secret:// value", () => {
+    const template = synth({ hereyaProjectEnv: projectEnv });
+    template.resourceCountIs("AWS::SecretsManager::Secret", 2);
+    template.resourceCountIs("Custom::SecureParameter", 0);
+    template.hasResourceProperties("AWS::SecretsManager::Secret", {
+      Name: "/TestStack/API_KEY",
+    });
+  });
+
+  test("secretStore=ssm writes SecureString parameters instead of secrets", () => {
+    const template = synth({ hereyaProjectEnv: projectEnv, secretStore: "ssm" });
+    template.resourceCountIs("AWS::SecretsManager::Secret", 0);
+    template.resourceCountIs("Custom::SecureParameter", 2);
+    template.hasResourceProperties("Custom::SecureParameter", {
+      Name: "/hereya/TestStack/API_KEY",
+      Value: "s3cr3t",
+    });
+    template.hasResourceProperties("AWS::Lambda::Function", {
+      Runtime: "nodejs22.x",
+    });
+    const [taskDef] = Object.values(
+      template.findResources("AWS::ECS::TaskDefinition")
+    ) as Array<{ Properties: { ContainerDefinitions: any[] } }>;
+    const container = taskDef.Properties.ContainerDefinitions[0];
+    const apiKey = container.Secrets.find((s: any) => s.Name === "API_KEY");
+    expect(JSON.stringify(apiKey.ValueFrom)).toContain(":parameter/hereya/TestStack/API_KEY");
+    expect(container.Environment).toEqual(
+      expect.arrayContaining([{ Name: "PUBLIC_FLAG", Value: "on" }])
+    );
+  });
+
+  test("secretStore=ssm makes the task definition wait for the parameters", () => {
+    const template = synth({ hereyaProjectEnv: projectEnv, secretStore: "ssm" });
+    const taskDefs = template.findResources("AWS::ECS::TaskDefinition");
+    const [taskDef] = Object.values(taskDefs) as Array<{ DependsOn?: string[] }>;
+    const params = Object.keys(template.findResources("Custom::SecureParameter"));
+    expect(taskDef.DependsOn).toEqual(expect.arrayContaining(params));
+  });
+
+  test("secretStore=ssm without secrets creates no writer function", () => {
+    const template = synth({ secretStore: "ssm" });
+    template.resourceCountIs("Custom::SecureParameter", 0);
+    template.resourceCountIs("AWS::Lambda::Function", 0);
+  });
+
+  test("rejects an unknown secretStore", () => {
+    expect(() => synth({ secretStore: "vault" })).toThrow(/secretStore/);
+  });
+});
